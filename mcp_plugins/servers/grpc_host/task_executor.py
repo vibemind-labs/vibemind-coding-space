@@ -1185,10 +1185,15 @@ Output ONLY the execution plan, nothing else."""
             output = stdout.decode('utf-8', errors='replace')
             error_output = stderr.decode('utf-8', errors='replace')
 
+            error = None
+            if proc.returncode != 0:
+                # Test runners such as node --test report failures on stdout; keep both tails.
+                tail = "\n".join(part.strip()[-3000:] for part in (error_output, output) if part.strip())
+                error = f"Command failed (exit {proc.returncode}): {command}" + (f"\n{tail}" if tail else "")
             return TaskExecutionResult(
                 success=proc.returncode == 0,
                 output=output,
-                error=error_output if proc.returncode != 0 else None,
+                error=error,
             )
 
         except Exception as e:

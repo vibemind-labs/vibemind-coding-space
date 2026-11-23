@@ -162,3 +162,15 @@ async def test_outside_commands_are_not_run_in_openfang_mode(daemon: _Daemon, tm
         result = await _executor(tmp_path).execute_task(task)
         assert not result.success and "Not run in OpenFang-only mode" in (result.error or "")
     assert daemon.posts == []
+
+
+async def test_failed_command_reports_exit_code_and_output_even_without_stderr(tmp_path: Path) -> None:
+    # node --test writes its failures to stdout; the error must still say what failed.
+    import sys
+    executor = _executor(tmp_path)
+    command = f'"{sys.executable}" -c "print(\'not ok 1 - erledigen setzt erledigt\'); raise SystemExit(1)"'
+    task = Task(id="T-1", epic_id="E-1", type="verify_unit", title="t", description="d", command=command,
+                auto_retry=False)
+    result = await executor._execute_bash(task)
+    assert result.success is False
+    assert "exit 1" in result.error and "not ok 1 - erledigen setzt erledigt" in result.error
