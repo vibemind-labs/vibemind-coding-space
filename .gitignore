@@ -76,8 +76,8 @@ electron-minimal-test/out/
 screenshots/*.png
 screenshots/*.jpg
 
-# Temporary root-level debug/poll/fix scripts
-_*.py
+# Temporary root-level debug/poll/fix scripts (anchored: `_*.py` alone also ignored every __init__.py)
+/_*.py
 check_task_data.py
 dry_run_enrichment.py
 dry_run_prompts.py
