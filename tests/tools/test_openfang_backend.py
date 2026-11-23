@@ -187,6 +187,17 @@ async def test_direct_cli_calls_reach_openfang_and_batch_is_refused(daemon: _Dae
         await tool.execute_batch([("a", "prompt", None, "general")])
 
 
+async def test_context_loading_and_outside_services_are_off(daemon: _Daemon, tmp_path: Path) -> None:
+    from src.tools.openfang_only import no_outside_services
+
+    tool = ClaudeCodeTool(working_dir=str(tmp_path))  # default asks for context loading
+
+    assert tool.load_context is False
+    assert no_outside_services() is True
+    # The vector-store context loader returns before touching a model or a store.
+    assert await tool._load_fungus_context("anything") == ""
+
+
 def test_recovery_planner_has_no_client_in_openfang_mode(daemon: _Daemon) -> None:
     from src.mcp.planner import MCPPlanner
 
