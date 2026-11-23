@@ -73,6 +73,13 @@ async def run(args):
         except Exception:
             pass
 
+    no_som = getattr(args, "no_som", False)
+    if os.environ.get("LLM_BACKEND", "").strip().lower() == "openfang":
+        # OpenFang-only run: no Docker sandbox, no SoM agents and no AutoGen
+        # teams - they need containers or provider keys.
+        som_config = {}
+        no_som = True
+
     # Create output dir
     Path(output_dir).mkdir(parents=True, exist_ok=True)
 
@@ -107,7 +114,7 @@ async def run(args):
         output_dir=output_dir,
         event_bus=None,  # No shared event bus — we're in our own process
         max_parallel_tasks=args.parallelism,
-        enable_som=not getattr(args, 'no_som', False),
+        enable_som=not no_som,
         som_config=som_config,
         skip_task_gen=skip_task_gen,
     )
@@ -255,8 +262,11 @@ async def run(args):
     logger.info("Lock file removed")
 
     # Auto-sync to DB via API (fire and forget)
+    standalone = os.environ.get("LLM_BACKEND", "").strip().lower() == "openfang"
     try:
         import urllib.request
+        if standalone:
+            raise RuntimeError("outside services are off (LLM_BACKEND=openfang)")
         req = urllib.request.Request(
             "http://127.0.0.1:8000/api/v1/dashboard/sync-tasks",
             data=json.dumps({"output_dir": output_dir}).encode(),
@@ -270,6 +280,8 @@ async def run(args):
 
     # Notify API that generation is complete (cleanup _active_generations)
     try:
+        if standalone:
+            raise RuntimeError("outside services are off (LLM_BACKEND=openfang)")
         req = urllib.request.Request(
             "http://127.0.0.1:8000/api/v1/dashboard/generation-complete",
             data=json.dumps({"project_id": project_id}).encode(),

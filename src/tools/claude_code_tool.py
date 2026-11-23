@@ -343,6 +343,9 @@ Use this for implementing features, fixing bugs, or creating new components.""",
         if self._using_openfang:
             self.cli = _OpenFangCLI(self)
             self.cli_pool = None
+            # Context loading reaches Supermemory, Qdrant and Redis and downloads
+            # an embedding model. None of that may happen in this mode.
+            self.load_context = False
             self.logger.info(
                 "backend_selected",
                 backend="openfang",
@@ -440,7 +443,7 @@ Use this for implementing features, fixing bugs, or creating new components.""",
         
         # Initialize Supermemory client
         SupermemoryTools = _get_supermemory_tools()
-        if SupermemoryTools and ClaudeCodeTool._supermemory is None:
+        if SupermemoryTools and ClaudeCodeTool._supermemory is None and not self._using_openfang:
             ClaudeCodeTool._supermemory = SupermemoryTools()
             if ClaudeCodeTool._supermemory.client:
                 self.logger.info("supermemory_initialized_for_context")
@@ -774,7 +777,7 @@ Use this for implementing features, fixing bugs, or creating new components.""",
             Formatted context string with relevant code snippets
         """
         # Allow disabling Fungus context via env var (avoids SentenceTransformer GPU segfaults)
-        if os.environ.get("DISABLE_FUNGUS", "").lower() in ("1", "true", "yes"):
+        if self._using_openfang or os.environ.get("DISABLE_FUNGUS", "").lower() in ("1", "true", "yes"):
             return ""
 
         if not ClaudeCodeTool._fungus:

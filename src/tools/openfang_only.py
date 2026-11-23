@@ -12,3 +12,14 @@ import os
 def openfang_only() -> bool:
     """True when key-based model backends are forbidden."""
     return os.environ.get("LLM_BACKEND", "").strip().lower() == "openfang"
+
+
+def no_outside_services() -> bool:
+    """True when the run must not contact any service except OpenFang.
+
+    The defaults of the engine point at ports that other programs use on a
+    developer machine (a browser check on :3100, a desktop automation backend
+    on :8007, a vector store on :6333, the engine API on :8000). In
+    OpenFang-only mode those calls are switched off, not redirected.
+    """
+    return openfang_only()

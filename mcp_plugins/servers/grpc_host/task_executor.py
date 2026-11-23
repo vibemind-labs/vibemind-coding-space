@@ -550,6 +550,9 @@ class TaskExecutor:
         Returns BrowserCheckResult with check outcomes otherwise.
         Gracefully degrades if anything is unavailable.
         """
+        from src.tools.openfang_only import no_outside_services
+        if no_outside_services():
+            return None  # no browser check against whatever listens on the sandbox port
         bridge = self._get_nemoclaw_bridge()
         if bridge is None:
             return None
@@ -613,6 +616,9 @@ class TaskExecutor:
         Returns AutomationDebugResult with findings otherwise.
         Gracefully degrades if Automation_ui is not running.
         """
+        from src.tools.openfang_only import no_outside_services
+        if no_outside_services():
+            return None  # no instruction to a desktop automation backend
         bridge = self._get_automation_ui_bridge()
         if bridge is None:
             return None

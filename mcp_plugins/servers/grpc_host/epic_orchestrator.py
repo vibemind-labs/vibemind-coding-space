@@ -203,6 +203,9 @@ class EpicOrchestrator:
         # ── Live DB Sync ──
         self.db_sync = None
         try:
+            from src.tools.openfang_only import no_outside_services
+            if no_outside_services():
+                raise RuntimeError("outside services are off (LLM_BACKEND=openfang)")
             from db_task_sync import DBTaskSync
             self.db_sync = DBTaskSync()
             logger.info("Live DB sync enabled")
@@ -2027,6 +2030,9 @@ async def test_epic_orchestrator():
 
 async def _trigger_e2e_tests_impl(project_path: str, output_dir: str, epic_id: str):
     """Fire-and-forget: call Automation UI E2E test runner after epic completion."""
+    from src.tools.openfang_only import no_outside_services
+    if no_outside_services():
+        return
     import aiohttp
 
     automation_url = os.environ.get("AUTOMATION_UI_URL", "http://coding-engine-automation-ui:8007")
