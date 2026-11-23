@@ -512,6 +512,13 @@ class EpicOrchestrator:
         import subprocess as _sp
         import time as _time
 
+        from src.tools.openfang_only import no_outside_services
+        if no_outside_services():
+            # Runs npx prisma and a dev server, and repairs through another path.
+            # The OpenFang path checks the app with a verify_run task instead.
+            logger.info("Dev server auto-start skipped: OpenFang-only mode")
+            return
+
         MAX_FIX_ATTEMPTS = 5
 
         try:

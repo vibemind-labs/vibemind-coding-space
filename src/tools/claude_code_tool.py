@@ -1946,7 +1946,9 @@ Use this for implementing features, fixing bugs, or creating new components.""",
         pattern1 = r'```(?:filepath:\s*(.+?))\n(.*?)```'
         for filepath, code in re.findall(pattern1, content, re.DOTALL):
             filepath = filepath.strip()
-            if filepath and "/" in filepath:
+            # A path with a folder, or a root file with an extension (package.json).
+            # Anything else after "filepath:" is not a file name.
+            if filepath and re.fullmatch(r"[\w@.\-/]+", filepath) and ("/" in filepath or "." in filepath):
                 files.append(GeneratedFile(
                     path=filepath, content=code.rstrip(),
                     language=self._detect_language(filepath),

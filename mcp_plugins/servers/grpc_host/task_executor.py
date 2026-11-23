@@ -53,6 +53,15 @@ except ImportError:
     NemoClawBridge = None
     BrowserCheckResult = None
 
+def _app_check():
+    """app_check.py next to this file, imported the same way as epic_task_generator."""
+    try:
+        import app_check
+    except ImportError:
+        from mcp_plugins.servers.grpc_host import app_check
+    return app_check
+
+
 # Automation_ui debug bridge (optional)
 try:
     from mcp_plugins.servers.automation_ui_bridge import AutomationUIBridge, AutomationDebugResult
@@ -206,7 +215,20 @@ TASK_SKILL_MAPPING: Dict[str, Tuple[str, Optional[str], Optional[str], int]] = {
     "verify_space_contract": ("BashExecutor", None, None, 3),
     "verify_space_tests": ("BashExecutor", None, None, 3),
     "verify_space_status": ("BashExecutor", None, None, 3),
+    # App start: run the start command, call the app, stop it (app_check.py)
+    "verify_run": ("RunCheck", None, None, 3),
+    # Packages of the generated project, guarded (app_check.install_deps)
+    "install_deps": ("DepsInstaller", None, None, 3),
 }
+
+# Executors whose failure is a check result, not a model reply. With OpenFang a
+# failed check goes back to the model as a repair request, then runs again.
+CHECK_EXECUTORS = ("BashExecutor", "RunCheck", "DepsInstaller")
+
+# In OpenFang-only mode these commands are not run by a BashExecutor task: they
+# install, build with downloads or start containers. Packages go through the
+# guarded install_deps task instead.
+_OUTSIDE_COMMAND = re.compile(r"\b(npm\s+(install|i|ci|update)|npx|yarn|pnpm|prisma|docker)\b")
 
 # Default commands for verification tasks
 VERIFICATION_COMMANDS: Dict[str, str] = {
@@ -374,6 +396,10 @@ class TaskExecutor:
                 result = await self._execute_via_orchestrator(task)
             elif agent_name == "BashExecutor":
                 result = await self._execute_bash(task)
+            elif agent_name == "RunCheck":
+                result = await self._execute_run_check(task)
+            elif agent_name == "DepsInstaller":
+                result = await self._execute_install_deps(task)
             elif agent_name == "CheckpointHandler":
                 result = await self._handle_checkpoint(task)
             elif agent_name == "NotificationHandler":
@@ -423,6 +449,23 @@ class TaskExecutor:
                                     return result
                 except Exception as e:
                     logger.debug(f"SoM event publishing failed: {e}")
+
+            # 5a. OpenFang: a failed check goes back to the model with its output,
+            # then the check runs again. Running an unchanged check again would
+            # only fail again, so without a repair there is no retry.
+            if (not result.success and agent_name in CHECK_EXECUTORS and self._using_openfang()
+                    and not self.som_bridge):
+                if task.auto_retry and task.retry_count < task.max_retries:
+                    repaired = await self._repair_after_failed_check(task, result)
+                    if repaired:
+                        task.retry_count += 1
+                        logger.info(f"Repair written for {task.id}, checking again "
+                                    f"(attempt {task.retry_count}/{task.max_retries})")
+                        return await self.execute_task(task)
+                await self._update_task_status(task, TaskStatus.FAILED.value, result.error)
+                result.duration_seconds = time.time() - start_time
+                result.retry_count = task.retry_count
+                return result
 
             # 5. Handle retries if failed (standard path, no SoM)
             if not result.success and task.auto_retry and task.retry_count < task.max_retries:
@@ -1023,6 +1066,60 @@ Output ONLY the execution plan, nothing else."""
         return "\n".join(parts)
 
     # =========================================================================
+    # App start, packages and repair (OpenFang path)
+    # =========================================================================
+
+    def _using_openfang(self) -> bool:
+        try:
+            from src.tools.openfang_only import openfang_only
+            if openfang_only():
+                return True
+        except ImportError:
+            pass
+        return getattr(self._claude_tool, "backend_type", "") == "openfang"
+
+    async def _execute_run_check(self, task: Task) -> TaskExecutionResult:
+        """Start the app with task.command, call it, stop it. Checks come from success_criteria."""
+        parse_checks, run_check = _app_check().parse_checks, _app_check().run_check
+        command = task.command or "npm start"
+        outcome = await asyncio.to_thread(
+            run_check, command, self.output_dir, parse_checks(task.success_criteria),
+            float(os.environ.get("ENGINE_RUN_CHECK_START_S", "30") or 30),
+        )
+        logger.info(f"Run check {'passed' if outcome.ok else 'failed'} | task_id={task.id} | "
+                    + " ; ".join(outcome.details))
+        return TaskExecutionResult(success=outcome.ok, output=outcome.report,
+                                   error=None if outcome.ok else outcome.report)
+
+    async def _execute_install_deps(self, task: Task) -> TaskExecutionResult:
+        install_deps = _app_check().install_deps
+        outcome = await asyncio.to_thread(install_deps, self.output_dir)
+        logger.info(f"Install deps {'ok' if outcome.ok else 'failed'} | task_id={task.id}")
+        return TaskExecutionResult(success=outcome.ok, output=outcome.report,
+                                   error=None if outcome.ok else outcome.report)
+
+    async def _repair_after_failed_check(self, task: Task, result: TaskExecutionResult) -> bool:
+        """One model request with the failure; True when it wrote at least one file."""
+        repair_prompt = _app_check().repair_prompt
+        claude_tool = self._get_claude_tool()
+        if claude_tool is None:
+            return False
+        failure = (result.error or "") + ("\n" + result.output if result.output and result.output != result.error else "")
+        prompt = repair_prompt(task.title, task.description or "", task.success_criteria, failure)
+        prompt += self._existing_files_block(self.output_dir, task_text=prompt)
+        try:
+            reply = await claude_tool.execute(prompt=prompt, agent_type=self._get_agent_type(task))
+        except Exception as e:  # quota errors included: no repair, the check stays failed
+            logger.warning(f"Repair request failed for {task.id}: {e}")
+            return False
+        written = [getattr(f, "path", str(f)) for f in (getattr(reply, "files", None) or [])]
+        if written:
+            paths = [str(p).replace("\\", "/") for p in written]
+            task.output_files = sorted(set(list(task.output_files or []) + paths))
+        logger.info(f"Repair for {task.id} wrote {len(written)} file(s): {written}")
+        return bool(written)
+
+    # =========================================================================
     # Bash Execution (Verification/Setup Tasks)
     # =========================================================================
 
@@ -1052,6 +1149,14 @@ Output ONLY the execution plan, nothing else."""
                 success=False,
                 output="",
                 error=f"No command specified for task type: {task.type}",
+            )
+
+        if self._using_openfang() and _OUTSIDE_COMMAND.search(command):
+            return TaskExecutionResult(
+                success=False,
+                output="",
+                error=(f"Not run in OpenFang-only mode: {command!r} installs, downloads or starts containers. "
+                       "Packages are installed by an install_deps task."),
             )
 
         logger.info(f"Executing bash command: {command} | task_id={task.id}")
@@ -1322,6 +1427,9 @@ Output ONLY the execution plan, nothing else."""
         Returns:
             TaskExecutionResult
         """
+        if self._using_openfang():
+            return TaskExecutionResult(success=False, output="",
+                                       error="Docker tasks are not run in OpenFang-only mode")
         # Map task types to docker commands
         docker_commands = {
             "docker_build": "docker compose build 2>/dev/null || docker-compose build",
