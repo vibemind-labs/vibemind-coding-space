@@ -107,7 +107,7 @@ async def run(args):
         output_dir=output_dir,
         event_bus=None,  # No shared event bus — we're in our own process
         max_parallel_tasks=args.parallelism,
-        enable_som=True,
+        enable_som=not getattr(args, 'no_som', False),
         som_config=som_config,
         skip_task_gen=skip_task_gen,
     )
@@ -456,6 +456,7 @@ def main():
     parser.add_argument("--parallelism", type=int, default=1)
     parser.add_argument("--max-rounds", type=int, default=10, help="Max generation rounds (auto-restart loop)")
     parser.add_argument("--no-loop", action="store_true", help="Run once, no auto-restart")
+    parser.add_argument("--no-som", action="store_true", help="Do not start the SoM bridge (no Docker sandbox, no VNC, no SoM agents)")
     parser.add_argument("--skip-task-gen", action="store_true", help="Skip task generation, only execute existing tasks")
     args = parser.parse_args()
 
