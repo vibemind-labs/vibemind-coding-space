@@ -211,6 +211,65 @@ async def test_request_is_short_and_names_one_output_form(daemon: _Daemon, tmp_p
     assert len(message) < 600
 
 
+async def test_written_file_has_lf_line_ends_only(daemon: _Daemon, tmp_path: Path) -> None:
+    daemon.reply = {"response": "```filepath: src/a.js\r\n'use strict';\r\n\r\nmodule.exports = 1;\r\n```\r\n"}
+
+    result = await _tool(tmp_path).execute(prompt="x")
+
+    assert [f.path for f in result.files] == ["src/a.js"]
+    raw = (tmp_path / "src" / "a.js").read_bytes()
+    assert b"\r" not in raw
+    assert raw.rstrip(b"\n") == b"'use strict';\n\nmodule.exports = 1;"
+
+
+def test_existing_files_block_shows_what_is_on_disk(tmp_path: Path) -> None:
+    from mcp_plugins.servers.grpc_host.task_executor import TaskExecutor
+
+    assert TaskExecutor._existing_files_block(tmp_path) == ""
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a.js").write_bytes(b"const a = 1;\r\nmodule.exports = a;\r\n")
+    (tmp_path / "src" / "big.js").write_bytes(b"x" * 500)
+    for hidden in (".git/config", "node_modules/pkg/index.js", ".generation_status.json"):
+        target = tmp_path / hidden
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("secret-looking content", encoding="utf-8")
+
+    block = TaskExecutor._existing_files_block(tmp_path, budget=100)
+
+    assert "- src/a.js" in block and "- src/big.js" in block
+    assert "### src/a.js" in block and "const a = 1;\nmodule.exports = a;" in block
+    assert "### src/big.js" not in block  # over the budget: path only
+    assert "\r" not in block
+    for left_out in (".git", "node_modules", ".generation_status", "secret-looking"):
+        assert left_out not in block
+
+
+async def test_one_call_per_task_and_written_files_land_on_the_task(daemon: _Daemon, tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from mcp_plugins.servers.grpc_host.task_executor import TaskExecutor
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "earlier.js").write_bytes(b"module.exports = 0;\n")
+    executor = TaskExecutor.__new__(TaskExecutor)
+    executor._claude_tool = _tool(tmp_path)
+    executor.output_dir = tmp_path
+    executor.two_stage = True
+    task = SimpleNamespace(
+        id="EPIC-001-CODE", type="api_service", title="Hello", description="Create src/hello.ts.",
+        output_files=[], success_criteria="file exists",
+    )
+
+    result = await executor._execute_claude(task, None)
+
+    assert result.success is True
+    assert len(daemon.posts) == 1  # no planning call
+    assert task.output_files == ["src/hello.ts"]
+    message = daemon.posts[0]["body"]["message"]
+    assert "# Task: Hello" in message and "### src/earlier.js" in message and "module.exports = 0;" in message
+
+
 def test_task_prompt_is_the_task_and_nothing_else() -> None:
     import json as _json
     from types import SimpleNamespace

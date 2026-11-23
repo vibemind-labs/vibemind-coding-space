@@ -693,7 +693,7 @@ class TaskExecutor:
             # fixed tech stack. The task file already says what to build. If the
             # single call fails, the task fails - there is nothing to fall back to.
             context = ""
-            execution_plan = self._openfang_task_prompt(task)
+            execution_plan = self._openfang_task_prompt(task) + self._existing_files_block(self.output_dir)
         else:
             # Stage 1: Gather all context
             context = self._gather_context(task, skill_name)
@@ -734,6 +734,11 @@ class TaskExecutor:
             if ok and getattr(claude_tool, 'backend_type', '') == 'openfang' and not written:
                 ok = False
                 err = 'no file written: the model reply contained no file block'
+            if getattr(claude_tool, 'backend_type', '') == 'openfang' and written:
+                # Record what was written on the task itself, so the task file
+                # and anything that displays it name the real files.
+                paths = [str(p).replace('\\', '/') for p in written]
+                task.output_files = sorted(set(list(task.output_files or []) + paths))
             return TaskExecutionResult(
                 success=ok,
                 output=result.output if hasattr(result, 'output') else str(result),
@@ -860,6 +865,45 @@ Output ONLY the execution plan, nothing else."""
         if task.success_criteria:
             parts.extend(["", f"Done when: {task.success_criteria}"])
         return "\n".join(parts).strip()
+
+    @staticmethod
+    def _existing_files_block(output_dir, budget: Optional[int] = None) -> str:
+        """What earlier tasks already wrote, as part of the request.
+
+        Read straight from the output directory, so it is what is really on
+        disk. Lists every file path; adds file contents, smallest first, until
+        the character budget (OPENFANG_CONTEXT_CHARS, default 8000) is used.
+        Hidden files, .git and node_modules are left out. Empty directory:
+        empty string.
+        """
+        root = Path(output_dir)
+        if budget is None:
+            budget = int(os.environ.get("OPENFANG_CONTEXT_CHARS", "8000") or 8000)
+        files = []
+        if root.is_dir():
+            for path in sorted(root.rglob("*")):
+                rel = path.relative_to(root)
+                if not path.is_file() or any(p.startswith(".") or p == "node_modules" for p in rel.parts):
+                    continue
+                files.append((path, rel.as_posix()))
+        if not files:
+            return ""
+
+        lines = ["", "", "## Files that already exist (do not return them again unless the task changes them)"]
+        lines.extend(f"- {rel}" for _, rel in files[:200])
+        if len(files) > 200:
+            lines.append(f"- ... and {len(files) - 200} more")
+        used = 0
+        for path, rel in sorted(files, key=lambda item: item[0].stat().st_size):
+            try:
+                text = path.read_bytes().decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+            except (OSError, UnicodeDecodeError):
+                continue  # binary or unreadable: the path above is enough
+            if used + len(text) > budget:
+                break
+            used += len(text)
+            lines.extend(["", f"### {rel}", "```", text.rstrip("\n"), "```"])
+        return "\n".join(lines)
 
     def _wrap_plan_for_execution(self, task: Task, plan: str) -> str:
         """

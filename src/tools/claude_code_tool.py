@@ -1730,6 +1730,9 @@ Use this for implementing features, fixing bugs, or creating new components.""",
         # The reply text only (never headers or environment), cut to 2000 chars:
         # without it a run that wrote no file cannot be explained afterwards.
         self.logger.info("openfang_reply", agent=self._openfang_agent, reply_chars=len(content), reply=content[:2000])
+        # The reply may carry CRLF. Use LF only, and write bytes below: text mode
+        # on Windows would turn every "\r\n" into "\r\r\n".
+        content = content.replace("\r\n", "\n").replace("\r", "\n")
 
         written_files: list = []
         if self.working_dir:
@@ -1741,7 +1744,7 @@ Use this for implementing features, fixing bugs, or creating new components.""",
                         self.logger.warning("file_outside_working_dir_rejected", path=gf.path)
                         continue
                     out_path.parent.mkdir(parents=True, exist_ok=True)
-                    out_path.write_text(gf.content, encoding="utf-8")
+                    out_path.write_bytes(gf.content.encode("utf-8"))
                     written_files.append(gf)
                 except Exception as write_err:
                     self.logger.warning("file_write_failed", path=gf.path, error=str(write_err))
