@@ -28,6 +28,42 @@ logging.basicConfig(
 logger = logging.getLogger("run_generation")
 
 
+def install_audit_log(target: str) -> None:
+    """Write one line for every process this run starts and every host it resolves or connects to.
+
+    Uses the interpreter's audit hook, so nothing is sampled and a process that
+    lives for 50 ms is recorded like any other. Only the executable and its
+    arguments are written - never the environment of the child.
+    """
+    import threading
+
+    lock = threading.Lock()
+
+    def hook(event: str, args: tuple) -> None:
+        if event == "subprocess.Popen":
+            argv = args[1] if isinstance(args[1], (list, tuple)) else [args[1]]
+            line = "process " + json.dumps([str(args[0])] + [str(a) for a in argv][:16])
+        elif event == "os.system":
+            line = "process " + json.dumps([str(args[0])])
+        elif event == "socket.connect":
+            line = "connect " + json.dumps(str(args[1]))
+        elif event == "socket.getaddrinfo":
+            line = "resolve " + json.dumps(f"{args[0]}:{args[1]}")
+        else:
+            return
+        try:
+            with lock, open(target, "a", encoding="utf-8") as handle:
+                handle.write(f"{time.time():.3f} {line}\n")
+        except Exception:
+            pass
+
+    sys.addaudithook(hook)
+
+
+if os.environ.get("ENGINE_AUDIT_LOG", "").strip():
+    install_audit_log(os.environ["ENGINE_AUDIT_LOG"].strip())
+
+
 async def run(args):
     from epic_orchestrator import EpicOrchestrator
 

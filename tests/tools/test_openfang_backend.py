@@ -245,6 +245,50 @@ def test_existing_files_block_shows_what_is_on_disk(tmp_path: Path) -> None:
         assert left_out not in block
 
 
+def test_tight_budget_keeps_the_files_the_task_names_and_their_tests(tmp_path: Path) -> None:
+    from mcp_plugins.servers.grpc_host.task_executor import TaskExecutor
+
+    for rel, body in {
+        "src/liste.js": "class Liste {}\nmodule.exports = { Liste };\n" + "// a\n" * 40,
+        "test/liste.test.js": "const { Liste } = require('../src/liste.js');\n" + "// t\n" * 40,
+        "src/other.js": "module.exports = 1;\n",
+        "src/tiny.js": "1;\n",
+    }.items():
+        target = tmp_path / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(body.encode("utf-8"))
+
+    # 243 + 246 characters for the two relevant files; nothing else fits into 490.
+    block = TaskExecutor._existing_files_block(tmp_path, budget=490, task_text="Extend src/liste.js with a method.")
+
+    # Named file first, then the test that mentions it; the unrelated files only as paths.
+    assert block.index("### src/liste.js") < block.index("### test/liste.test.js")
+    assert "### src/other.js" not in block and "### src/tiny.js" not in block
+    for rel in ("- src/liste.js", "- test/liste.test.js", "- src/other.js", "- src/tiny.js"):
+        assert rel in block
+
+
+def test_audit_log_records_short_lived_processes(tmp_path: Path) -> None:
+    import sys as _sys
+
+    log = tmp_path / "audit.log"
+    script = (
+        "import os, sys, subprocess\n"
+        f"sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r})\n"
+        "import run_generation\n"
+        "subprocess.run([sys.executable, '-c', 'pass'], env={**os.environ, 'SOME_SECRET': 'do-not-log'})\n"
+    )
+    env = {**__import__("os").environ, "ENGINE_AUDIT_LOG": str(log)}
+    done = subprocess.run([_sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=120)
+
+    assert done.returncode == 0, done.stderr[-400:]
+    lines = log.read_text(encoding="utf-8").splitlines()
+    started = [line for line in lines if " process " in line]
+    # Windows hands the audit hook one command-line string, POSIX a list.
+    assert any("-c pass" in line or '"-c", "pass"' in line for line in started), started
+    assert "do-not-log" not in log.read_text(encoding="utf-8")
+
+
 async def test_one_call_per_task_and_written_files_land_on_the_task(daemon: _Daemon, tmp_path: Path) -> None:
     from types import SimpleNamespace
 

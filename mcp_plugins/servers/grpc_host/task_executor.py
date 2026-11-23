@@ -693,7 +693,8 @@ class TaskExecutor:
             # fixed tech stack. The task file already says what to build. If the
             # single call fails, the task fails - there is nothing to fall back to.
             context = ""
-            execution_plan = self._openfang_task_prompt(task) + self._existing_files_block(self.output_dir)
+            task_prompt = self._openfang_task_prompt(task)
+            execution_plan = task_prompt + self._existing_files_block(self.output_dir, task_text=task_prompt)
         else:
             # Stage 1: Gather all context
             context = self._gather_context(task, skill_name)
@@ -867,7 +868,7 @@ Output ONLY the execution plan, nothing else."""
         return "\n".join(parts).strip()
 
     @staticmethod
-    def _existing_files_block(output_dir, budget: Optional[int] = None) -> str:
+    def _existing_files_block(output_dir, budget: Optional[int] = None, task_text: str = "") -> str:
         """What earlier tasks already wrote, as part of the request.
 
         Read straight from the output directory, so it is what is really on
@@ -893,14 +894,34 @@ Output ONLY the execution plan, nothing else."""
         lines.extend(f"- {rel}" for _, rel in files[:200])
         if len(files) > 200:
             lines.append(f"- ... and {len(files) - 200} more")
+
+        # Contents in order of relevance, so a tight budget keeps what the task
+        # needs: 0 = files the task names, 1 = files that mention one of those
+        # by name (their tests, their callers), 2 = everything else.
+        named = {rel for _, rel in files if rel in (task_text or "")}
+        stems = {Path(rel).stem for rel in named}
+
+        def rank(item) -> tuple:
+            path, rel = item
+            if rel in named:
+                return (0, path.stat().st_size)
+            if stems:
+                try:
+                    body = path.read_bytes().decode("utf-8", errors="ignore")
+                except OSError:
+                    body = ""
+                if any(stem and stem in body for stem in stems):
+                    return (1, path.stat().st_size)
+            return (2, path.stat().st_size)
+
         used = 0
-        for path, rel in sorted(files, key=lambda item: item[0].stat().st_size):
+        for path, rel in sorted(files, key=rank):
             try:
                 text = path.read_bytes().decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
             except (OSError, UnicodeDecodeError):
                 continue  # binary or unreadable: the path above is enough
             if used + len(text) > budget:
-                break
+                continue  # too big for what is left; a smaller, less relevant file may still fit
             used += len(text)
             lines.extend(["", f"### {rel}", "```", text.rstrip("\n"), "```"])
         return "\n".join(lines)
