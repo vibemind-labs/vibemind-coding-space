@@ -64,6 +64,57 @@ if os.environ.get("ENGINE_AUDIT_LOG", "").strip():
     install_audit_log(os.environ["ENGINE_AUDIT_LOG"].strip())
 
 
+async def run_epic_pool(epic_ids, run_one, workers, stop_on_failure, after_epic=None):
+    """Run the epics in order with ``workers`` workers.
+
+    With ``stop_on_failure`` the first epic with a failed task (or an exception) ends the chain:
+    epics not yet started are skipped, so no further model calls are spent on work that builds
+    on a broken part. Returns completed/failed task counts, the failed epic and the skipped ones.
+    """
+    queue = asyncio.Queue()
+    for eid in epic_ids:
+        queue.put_nowait(eid)
+    state = {"completed": 0, "failed": 0, "stopped_after": None, "skipped": []}
+
+    def stop(epic_id):
+        if state["stopped_after"] is None:
+            state["stopped_after"] = epic_id
+        while True:
+            try:
+                state["skipped"].append(queue.get_nowait())
+            except asyncio.QueueEmpty:
+                break
+        logger.warning("Stopping after failed %s; skipped: %s", epic_id, state["skipped"])
+
+    async def worker(worker_id):
+        while True:
+            try:
+                epic_id = queue.get_nowait()
+            except asyncio.QueueEmpty:
+                return
+            logger.info("Worker-%d: === Running %s ===", worker_id, epic_id)
+            try:
+                result = await run_one(epic_id)
+            except Exception as e:  # noqa: BLE001 - one epic must not end the pool
+                logger.error("Worker-%d: %s failed: %s", worker_id, epic_id, e)
+                state["failed"] += 1
+                if stop_on_failure:
+                    stop(epic_id)
+                continue
+            state["completed"] += result.completed_tasks
+            state["failed"] += result.failed_tasks
+            logger.info("Worker-%d: %s done: %d completed, %d failed",
+                        worker_id, epic_id, result.completed_tasks, result.failed_tasks)
+            if stop_on_failure and result.failed_tasks > 0:
+                stop(epic_id)
+            if after_epic is not None:
+                await after_epic(worker_id, epic_id, result)
+
+    await asyncio.gather(*(worker(i) for i in range(max(1, workers))))
+    state["skipped"].sort(key=epic_ids.index)
+    return state
+
+
 async def run(args):
     from epic_orchestrator import EpicOrchestrator
 
@@ -174,83 +225,52 @@ async def run(args):
     num_workers = min(args.parallelism, len(epic_ids))
     logger.info("Worker pool: %d workers for %d epics", num_workers, len(epic_ids))
 
-    total_completed = 0
-    total_failed = 0
     all_task_results = []
     results_lock = asyncio.Lock()
+    stop_on_failure = bool(getattr(args, "stop_on_failed_epic", False))
 
-    epic_queue = asyncio.Queue()
-    for eid in epic_ids:
-        await epic_queue.put(eid)
+    async def after_epic(worker_id: int, epic_id: str, result) -> None:
+        # Auto-fix failed tasks before next epic (not when the chain stops here)
+        if result.failed_tasks > 0 and not stop_on_failure:
+            await _auto_fix_between_epics(output_dir, epic_id, result)
 
-    async def worker(worker_id: int):
-        nonlocal total_completed, total_failed
-        while True:
-            try:
-                epic_id = epic_queue.get_nowait()
-            except asyncio.QueueEmpty:
-                break
+        # Export task statuses for DB sync
+        try:
+            epic_results = []
+            if hasattr(orchestrator, '_last_task_list') and orchestrator._last_task_list:
+                for task in orchestrator._last_task_list.tasks:
+                    epic_results.append({
+                        "task_id": task.id,
+                        "epic_id": epic_id,
+                        "status": task.status,
+                        "error_message": task.error_message or "",
+                        "output_files": getattr(task, 'output_files', []) or [],
+                        "retry_count": getattr(task, 'retry_count', 0),
+                    })
+            else:
+                enriched = Path(project_path) / "tasks" / f"{epic_id.lower()}-tasks-enriched.json"
+                if enriched.exists():
+                    edata = json.loads(enriched.read_text(encoding="utf-8"))
+                    tasks = edata.get("tasks", [])
+                    for t in tasks:
+                        tid = t.get("id", t.get("task_id", ""))
+                        epic_results.append({
+                            "task_id": tid,
+                            "epic_id": epic_id,
+                            # No per-task result exists here: an epic-level
+                            # success does not prove each task was done.
+                            "status": "pending" if result.success else "failed",
+                            "error_message": "status unknown: no task list available",
+                            "output_files": [],
+                            "retry_count": 0,
+                        })
+            async with results_lock:
+                all_task_results.extend(epic_results)
+        except Exception as te:
+            logger.warning("Worker-%d: Could not export task status for %s: %s", worker_id, epic_id, te)
 
-            logger.info("Worker-%d: === Running %s ===", worker_id, epic_id)
-            try:
-                result = await orchestrator.run_epic(epic_id)
-
-                async with results_lock:
-                    total_completed += result.completed_tasks
-                    total_failed += result.failed_tasks
-
-                logger.info(
-                    "Worker-%d: %s done: %d completed, %d failed",
-                    worker_id, epic_id, result.completed_tasks, result.failed_tasks,
-                )
-
-                # Auto-fix failed tasks before next epic
-                if result.failed_tasks > 0:
-                    await _auto_fix_between_epics(output_dir, epic_id, result)
-
-                # Export task statuses for DB sync
-                try:
-                    epic_results = []
-                    if hasattr(orchestrator, '_last_task_list') and orchestrator._last_task_list:
-                        for task in orchestrator._last_task_list.tasks:
-                            epic_results.append({
-                                "task_id": task.id,
-                                "epic_id": epic_id,
-                                "status": task.status,
-                                "error_message": task.error_message or "",
-                                "output_files": getattr(task, 'output_files', []) or [],
-                                "retry_count": getattr(task, 'retry_count', 0),
-                            })
-                    else:
-                        enriched = Path(project_path) / "tasks" / f"{epic_id.lower()}-tasks-enriched.json"
-                        if enriched.exists():
-                            edata = json.loads(enriched.read_text(encoding="utf-8"))
-                            tasks = edata.get("tasks", [])
-                            for t in tasks:
-                                tid = t.get("id", t.get("task_id", ""))
-                                epic_results.append({
-                                    "task_id": tid,
-                                    "epic_id": epic_id,
-                                    # No per-task result exists here: an epic-level
-                                    # success does not prove each task was done.
-                                    "status": "pending" if result.success else "failed",
-                                    "error_message": "status unknown: no task list available",
-                                    "output_files": [],
-                                    "retry_count": 0,
-                                })
-                    async with results_lock:
-                        all_task_results.extend(epic_results)
-                except Exception as te:
-                    logger.warning("Worker-%d: Could not export task status for %s: %s", worker_id, epic_id, te)
-
-            except Exception as e:
-                logger.error("Worker-%d: %s failed: %s", worker_id, epic_id, e)
-                async with results_lock:
-                    total_failed += 1
-
-    # Start worker pool
-    workers = [asyncio.create_task(worker(i)) for i in range(num_workers)]
-    await asyncio.gather(*workers)
+    pool = await run_epic_pool(epic_ids, orchestrator.run_epic, num_workers, stop_on_failure, after_epic)
+    total_completed, total_failed = pool["completed"], pool["failed"]
 
     elapsed = time.time() - start_time
     logger.info(
@@ -269,6 +289,9 @@ async def run(args):
         "status": "completed" if total_failed == 0 else "completed_with_errors",
         "completed": total_completed,
         "failed": total_failed,
+        # Set when --stop-on-failed-epic ended the chain: the failed epic and the epics never started.
+        "stopped_after": pool["stopped_after"],
+        "skipped_epics": pool["skipped"],
         "elapsed_seconds": round(elapsed, 1),
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "task_results_file": str(task_status_file),
@@ -515,6 +538,8 @@ def main():
     parser.add_argument("--no-loop", action="store_true", help="Run once, no auto-restart")
     parser.add_argument("--no-som", action="store_true", help="Do not start the SoM bridge (no Docker sandbox, no VNC, no SoM agents)")
     parser.add_argument("--skip-task-gen", action="store_true", help="Skip task generation, only execute existing tasks")
+    parser.add_argument("--stop-on-failed-epic", action="store_true",
+                        help="End the chain at the first epic with a failed task; later epics are skipped")
     args = parser.parse_args()
 
     if args.no_loop:
