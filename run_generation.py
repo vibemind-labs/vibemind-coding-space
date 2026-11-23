@@ -241,6 +241,8 @@ async def run(args):
     # ── Post-Generation Fixes ──────────────────────────────────────────
     # Automatically fix common NestJS/React issues in the generated project
     try:
+        if os.environ.get("LLM_BACKEND", "").strip().lower() == "openfang":
+            raise RuntimeError("skipped (LLM_BACKEND=openfang): the output is reported as generated")
         from src.postgen.fix_nestjs_project import fix_nestjs_project
         logger.info("Running post-generation fixes on %s ...", output_dir)
         postgen_result = fix_nestjs_project(output_dir)
@@ -298,6 +300,13 @@ async def _auto_fix_between_epics(output_dir: str, epic_id: str, result):
     """Auto-fix common failures between epics so subsequent tasks don't get cancelled."""
     import subprocess as _sp
     import re as _re
+
+    if os.environ.get("LLM_BACKEND", "").strip().lower() == "openfang":
+        # No npm install, no prisma, no rewriting after the fact: a failed task
+        # stays failed and is reported as failed.
+        logger.info("Auto-fix skipped (LLM_BACKEND=openfang): %d failed tasks in %s stay failed",
+                    result.failed_tasks, epic_id)
+        return
 
     logger.info("Auto-fix: checking %d failed tasks from %s", result.failed_tasks, epic_id)
 
