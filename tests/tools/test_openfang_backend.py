@@ -305,6 +305,20 @@ def test_recovery_planner_has_no_client_in_openfang_mode(daemon: _Daemon) -> Non
     assert MCPPlanner(tool_registry=None, model="unused")._get_llm_client() is None
 
 
+async def test_no_typescript_check_between_epics_in_openfang_mode(
+    daemon: _Daemon, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mcp_plugins.servers.grpc_host.epic_orchestrator import EpicOrchestrator
+
+    def forbidden(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("npx must not be started in OpenFang-only mode")
+
+    monkeypatch.setattr(subprocess, "run", forbidden)
+    check = await EpicOrchestrator._run_inter_epic_build_check(None, "EPIC-001", None)  # type: ignore[arg-type]
+
+    assert check["checked"] is False and check["success"] is False
+
+
 def test_missing_typescript_tool_is_not_a_passed_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from mcp_plugins.servers.grpc_host.epic_orchestrator import EpicOrchestrator
 

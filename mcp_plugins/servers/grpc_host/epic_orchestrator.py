@@ -1856,6 +1856,13 @@ class EpicOrchestrator:
 
         Returns the root build check result dict.
         """
+        from src.tools.openfang_only import no_outside_services
+        if no_outside_services():
+            # `npx tsc` asks the npm registry when TypeScript is not installed in
+            # the project. The epic's own verify tasks are the check in this mode.
+            logger.info(f"[build_check] Epic {epic_id}: skipped (LLM_BACKEND=openfang), not checked")
+            return {"success": False, "error_count": -1, "errors": "build was not checked", "checked": False}
+
         output_dir = str(self.output_dir)
         build_checks = {}
 
