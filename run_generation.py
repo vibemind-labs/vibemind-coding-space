@@ -188,8 +188,10 @@ async def run(args):
                                 epic_results.append({
                                     "task_id": tid,
                                     "epic_id": epic_id,
-                                    "status": "completed" if result.success else "failed",
-                                    "error_message": "",
+                                    # No per-task result exists here: an epic-level
+                                    # success does not prove each task was done.
+                                    "status": "pending" if result.success else "failed",
+                                    "error_message": "status unknown: no task list available",
                                     "output_files": [],
                                     "retry_count": 0,
                                 })
@@ -391,6 +393,8 @@ async def _gpt_fix_schema(schema_path: Path, error: str) -> bool:
     """Use OpenAI to fix a broken Prisma schema."""
     import urllib.request
 
+    if os.environ.get("LLM_BACKEND", "").strip().lower() == "openfang":
+        return False  # key-based backends are forbidden in this mode
     api_key = os.environ.get("OPENAI_API_KEY", "")
     if not api_key:
         return False

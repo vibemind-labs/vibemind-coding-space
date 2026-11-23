@@ -534,7 +534,8 @@ class TaskExecutor:
             self._nemoclaw_bridge = NemoClawBridge(
                 app_url=app_url,
                 screenshot_dir=screenshot_dir,
-                enable_ai_analysis=bool(os.environ.get("OPENROUTER_API_KEY")),
+                enable_ai_analysis=bool(os.environ.get("OPENROUTER_API_KEY"))
+                and os.environ.get("LLM_BACKEND", "").strip().lower() != "openfang",
             )
             logger.info(f"NemoClaw bridge initialized | app_url={app_url}")
             return self._nemoclaw_bridge
@@ -709,11 +710,20 @@ class TaskExecutor:
                 skill_name=skill_name,
             )
 
+            # The tool reports written files as `files`; it has no `files_created`.
+            written = [getattr(f, 'path', str(f)) for f in (getattr(result, 'files', None) or [])]
+            ok = result.success if hasattr(result, 'success') else True
+            err = result.error if hasattr(result, 'error') else None
+            # With OpenFang this process writes every file itself, so the list is
+            # exact: a code task that wrote nothing is not done.
+            if ok and getattr(claude_tool, 'backend_type', '') == 'openfang' and not written:
+                ok = False
+                err = 'no file written: the model reply contained no file block'
             return TaskExecutionResult(
-                success=result.success if hasattr(result, 'success') else True,
+                success=ok,
                 output=result.output if hasattr(result, 'output') else str(result),
-                error=result.error if hasattr(result, 'error') else None,
-                files_created=result.files_created if hasattr(result, 'files_created') else [],
+                error=err,
+                files_created=written,
                 files_modified=result.files_modified if hasattr(result, 'files_modified') else [],
             )
 
@@ -785,19 +795,21 @@ Output ONLY the execution plan, nothing else."""
         Falls back to Claude CLI if API is unavailable.
         No file system access - pure text-in, text-out.
         """
-        # Try 1: Anthropic API (fast, direct)
+        # Try 1: Anthropic API (fast, direct) - never in OpenFang-only mode
+        from src.tools.openfang_only import openfang_only
+        use_key = not openfang_only()
         try:
             import anthropic
             import os
             from dotenv import load_dotenv
 
             # Load API key from .env if not in environment
-            if not os.environ.get("ANTHROPIC_API_KEY"):
+            if use_key and not os.environ.get("ANTHROPIC_API_KEY"):
                 load_dotenv(self.project_path / ".env")
                 project_root = Path(__file__).parent.parent.parent.parent
                 load_dotenv(project_root / ".env")
 
-            if os.environ.get("ANTHROPIC_API_KEY"):
+            if use_key and os.environ.get("ANTHROPIC_API_KEY"):
                 from src.llm_config import get_model
                 client = anthropic.AsyncAnthropic()
                 response = await client.messages.create(

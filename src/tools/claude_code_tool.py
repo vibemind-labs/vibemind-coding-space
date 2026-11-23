@@ -333,14 +333,33 @@ Use this for implementing features, fixing bugs, or creating new components.""",
         self._router_kind: Optional[str] = None  # "openclaude"
         self._instance_fallback_reason: Optional[str] = None
 
+        # OpenFang-only mode: the single allowed backend. No router probe, no
+        # key detection, no CLI - nothing below may pick up a provider key.
+        from src.tools.openfang_only import openfang_only
+        self._using_openfang = openfang_only() or settings.llm_backend == "openfang"
+        self._openfang_url = os.getenv("OPENFANG_URL", "http://127.0.0.1:4200").rstrip("/")
+        self._openfang_agent = os.getenv("VIBEMIND_CODING_AGENT", "brain-coder")
+        self._openfang_agent_id: Optional[str] = None
+        if self._using_openfang:
+            self.cli = _OpenFangCLI(self)
+            self.cli_pool = None
+            self.logger.info(
+                "backend_selected",
+                backend="openfang",
+                agent=self._openfang_agent,
+                reason="LLM_BACKEND=openfang, key-based backends forbidden",
+            )
+
         # Phase 11.W: openclaude is the preferred HTTP backend when reachable
-        self._detect_router_mode()
+        if not self._using_openfang:
+            self._detect_router_mode()
 
         # Check if LLM config has OpenRouter models configured
-        self._detect_openrouter_config()
+        if not self._using_openfang:
+            self._detect_openrouter_config()
 
         # Check for Kilo backend preference from config
-        if settings.llm_backend == "kilo":
+        if settings.llm_backend == "kilo" and not self._using_openfang:
             KiloCLI, KiloCLIPool, _ = _get_kilo_cli()
             if KiloCLI is not None:
                 try:
@@ -360,7 +379,7 @@ Use this for implementing features, fixing bugs, or creating new components.""",
                     self._using_kilo = False
 
         # If not using Kilo, use Claude (SDK or CLI)
-        if not self._using_kilo:
+        if not self._using_kilo and not self._using_openfang:
             ClaudeAgentTool, _, _, _ = _get_claude_agent_tool()
 
             # Check for environment variable to force CLI mode
@@ -1240,7 +1259,11 @@ Use this for implementing features, fixing bugs, or creating new components.""",
         import httpx
         start_time = time.time()
         result: Optional[CodeGenerationResult] = None
-        if self._using_router:
+        if self._using_openfang:
+            # The only backend in this mode. A failure is returned as a failed
+            # result and never falls through to the chain below.
+            result = await self._execute_via_openfang(full_prompt, agent_type=agent_type)
+        elif self._using_router:
             try:
                 result = await self._execute_via_router(full_prompt, agent_type=agent_type)
             except LLMQuotaExhausted:
@@ -1614,6 +1637,115 @@ Use this for implementing features, fixing bugs, or creating new components.""",
             execution_time_ms=0,
         )
 
+    # Calls made through OpenFang by this process. OPENFANG_MAX_CALLS caps them.
+    _openfang_calls: int = 0
+
+    async def _execute_via_openfang(
+        self,
+        prompt: str,
+        agent_type: str = "general",
+    ) -> "CodeGenerationResult":
+        """Send the prompt to one OpenFang agent and write the files it returns.
+
+        Text in, text out: the agent answers with ```filepath: blocks, this
+        process writes them below ``working_dir``. The agent itself needs no
+        access to the output directory.
+
+        Never falls back. Unreachable daemon, missing agent, HTTP error or an
+        empty reply all return ``success=False``. HTTP 402/429 and the local
+        call cap raise ``LLMQuotaExhausted`` so the run stops.
+        """
+        import httpx
+
+        cap = int(os.getenv("OPENFANG_MAX_CALLS", "0") or 0)
+        if cap and ClaudeCodeTool._openfang_calls >= cap:
+            raise LLMQuotaExhausted("openfang", 429, f"local call cap reached ({cap})")
+
+        daemon_key = os.getenv("OPENFANG_API_KEY", "").strip()
+        headers = {"Authorization": f"Bearer {daemon_key}"} if daemon_key else {}
+        system_msg = (
+            "You are a code generation assistant. Generate production-ready code files. "
+            "For each file, output it in this format:\n"
+            "```filepath: <relative/path/to/file>\n<code content>\n```\n"
+            "Generate complete, working files. No placeholders or TODOs. "
+            "Do not write files yourself; only return them in this format."
+        )
+        timeout = float(os.getenv("OPENFANG_TIMEOUT_S", "600"))
+
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                if self._openfang_agent_id is None:
+                    listing = await client.get(f"{self._openfang_url}/api/agents", headers=headers)
+                    listing.raise_for_status()
+                    agents = listing.json()
+                    if isinstance(agents, dict):
+                        agents = agents.get("agents") or []
+                    for agent in agents or []:
+                        if (agent.get("name") or "").lower() == self._openfang_agent.lower():
+                            self._openfang_agent_id = agent.get("id") or agent.get("agent_id")
+                            break
+                    if not self._openfang_agent_id:
+                        return CodeGenerationResult(
+                            success=False,
+                            error=f"openfang: agent {self._openfang_agent} not found",
+                        )
+                ClaudeCodeTool._openfang_calls += 1
+                resp = await client.post(
+                    f"{self._openfang_url}/api/agents/{self._openfang_agent_id}/message",
+                    json={"message": f"{system_msg}\n\n---\n\n{prompt}"},
+                    headers=headers,
+                )
+        except (httpx.HTTPError, ValueError) as e:
+            self.logger.error("openfang_unreachable", error=str(e)[:200])
+            return CodeGenerationResult(success=False, error=f"openfang unreachable: {str(e)[:200]}")
+
+        if resp.status_code in (402, 429):
+            raise LLMQuotaExhausted("openfang", resp.status_code, resp.text[:500])
+        if resp.status_code >= 400:
+            return CodeGenerationResult(
+                success=False,
+                error=f"openfang HTTP {resp.status_code}: {resp.text[:300]}",
+            )
+
+        try:
+            data = resp.json()
+        except ValueError:
+            return CodeGenerationResult(success=False, error="openfang: reply is not JSON")
+        content = ""
+        if isinstance(data, dict):
+            content = data.get("response") or data.get("text") or ""
+        if not isinstance(content, str) or not content.strip():
+            return CodeGenerationResult(success=False, error="openfang: empty reply")
+
+        written_files: list = []
+        if self.working_dir:
+            root = Path(self.working_dir).resolve()
+            for gf in self._parse_code_files(content):
+                try:
+                    out_path = (root / gf.path).resolve()
+                    if not out_path.is_relative_to(root):
+                        self.logger.warning("file_outside_working_dir_rejected", path=gf.path)
+                        continue
+                    out_path.parent.mkdir(parents=True, exist_ok=True)
+                    out_path.write_text(gf.content, encoding="utf-8")
+                    written_files.append(gf)
+                except Exception as write_err:
+                    self.logger.warning("file_write_failed", path=gf.path, error=str(write_err))
+
+        self.logger.info(
+            "openfang_complete",
+            agent=self._openfang_agent,
+            files_generated=len(written_files),
+            calls=ClaudeCodeTool._openfang_calls,
+        )
+        return CodeGenerationResult(
+            success=True,
+            files=written_files,
+            output=content,
+            error=None,
+            execution_time_ms=0,
+        )
+
     async def _execute_via_openrouter(
         self,
         prompt: str,
@@ -1874,6 +2006,8 @@ Use this for implementing features, fixing bugs, or creating new components.""",
     @property
     def backend_type(self) -> str:
         """Return the current backend type ('openclaude', 'router', 'openrouter', 'sdk', 'cli', or 'kilo')."""
+        if self._using_openfang:
+            return "openfang"
         if self._using_router:
             return self._router_kind or "router"
         if self._using_openrouter:
@@ -2202,6 +2336,8 @@ Use this for implementing features, fixing bugs, or creating new components.""",
             full_prompts.append((id_, enriched))
 
         # Execute batch
+        if self.cli_pool is None:
+            raise RuntimeError("batch execution is not available with LLM_BACKEND=openfang")
         responses = await self.cli_pool.execute_batch(full_prompts)
 
         # Convert to results
@@ -2520,3 +2656,18 @@ async def claude_code_tool(
     """
     tool = ClaudeCodeTool(working_dir=working_dir)
     return await tool.execute(prompt, context, agent_type)
+
+
+class _OpenFangCLI:
+    """Stands in for the CLI object in OpenFang-only mode.
+
+    Some code paths call ``tool.cli.execute`` directly. In this mode they must
+    reach OpenFang too, never a locally logged-in CLI.
+    """
+
+    def __init__(self, tool: "ClaudeCodeTool"):
+        self._tool = tool
+
+    async def execute(self, prompt: str, file_context: str = "general", **_ignored) -> "CodeGenerationResult":
+        return await self._tool._execute_via_openfang(prompt, agent_type=file_context)
+

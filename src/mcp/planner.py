@@ -176,6 +176,11 @@ OUTPUT FORMAT (JSON):
 
     def _get_llm_client(self):
         """Get or create LLM client."""
+        from src.tools.openfang_only import openfang_only
+        if openfang_only():
+            # Both clients below need a provider key; forbidden in this mode.
+            # Callers already handle "no client" by planning without a model.
+            return None
         if self._llm_client is None:
             # Check for OpenRouter first (uses OpenAI-compatible API)
             openrouter_key = os.getenv("OPENROUTER_API_KEY")

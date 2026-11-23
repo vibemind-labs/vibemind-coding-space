@@ -1830,11 +1830,13 @@ class EpicOrchestrator:
                 "errors": "TypeScript build check timed out after 120 seconds",
             }
         except FileNotFoundError:
-            logger.debug(f"[{label}] npx/tsc not found in {project_dir}, skipping build check")
+            # Not checked is not passed: without the tool nothing was verified.
+            logger.warning(f"[{label}] npx/tsc not found in {project_dir}: build NOT checked")
             return {
-                "success": True,
-                "error_count": 0,
-                "errors": "",
+                "success": False,
+                "error_count": -1,
+                "errors": "npx/tsc not found: build was not checked",
+                "checked": False,
             }
         except Exception as e:
             logger.warning(f"[{label}] Build check failed unexpectedly: {e}")
