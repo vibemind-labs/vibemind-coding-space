@@ -1226,9 +1226,16 @@ Use this for implementing features, fixing bugs, or creating new components.""",
             )
 
         # Build full prompt with all context
-        full_prompt = await self._build_enriched_prompt(
-            prompt, context, agent_type, auto_context,
-            skill_name=skill_name)
+        if self._using_openfang:
+            # The agent only returns text; this process writes the files. Skill
+            # texts ("Write files using Write tool"), rules for one tech stack,
+            # CLAUDE.md upkeep and a second output format would contradict that
+            # and make the request long. Send the task as given.
+            full_prompt = f"{prompt}\n\n## Context\n\n{context}" if context else prompt
+        else:
+            full_prompt = await self._build_enriched_prompt(
+                prompt, context, agent_type, auto_context,
+                skill_name=skill_name)
 
         # Enhanced logging for visibility
         # Longer preview (500 chars) for better debugging visibility
@@ -1667,13 +1674,14 @@ Use this for implementing features, fixing bugs, or creating new components.""",
         daemon_key = os.getenv("OPENFANG_API_KEY", "").strip()
         headers = {"Authorization": f"Bearer {daemon_key}"} if daemon_key else {}
         system_msg = (
-            "You are a code generation assistant. Generate production-ready code files. "
-            "For each file, output it in this format:\n"
-            "```filepath: <relative/path/to/file>\n<code content>\n```\n"
-            "Generate complete, working files. No placeholders or TODOs. "
-            "Do not write files yourself; only return them in this format."
+            "Answer with the complete content of every file the task asks for, and nothing else to do. "
+            "Do not use any tool and do not write, read or run anything yourself. "
+            "Return each file as one fenced block in exactly this form:\n"
+            "```filepath: <relative/path/to/file>\n<complete file content>\n```\n"
+            "Complete, working files. No placeholders."
         )
         timeout = float(os.getenv("OPENFANG_TIMEOUT_S", "600"))
+        self.logger.info("openfang_request", agent=self._openfang_agent, request_chars=len(system_msg) + len(prompt))
 
         try:
             async with httpx.AsyncClient(timeout=timeout) as client:
@@ -1719,6 +1727,9 @@ Use this for implementing features, fixing bugs, or creating new components.""",
             content = data.get("response") or data.get("text") or ""
         if not isinstance(content, str) or not content.strip():
             return CodeGenerationResult(success=False, error="openfang: empty reply")
+        # The reply text only (never headers or environment), cut to 2000 chars:
+        # without it a run that wrote no file cannot be explained afterwards.
+        self.logger.info("openfang_reply", agent=self._openfang_agent, reply_chars=len(content), reply=content[:2000])
 
         written_files: list = []
         if self.working_dir:

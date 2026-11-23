@@ -198,6 +198,48 @@ async def test_context_loading_and_outside_services_are_off(daemon: _Daemon, tmp
     assert await tool._load_fungus_context("anything") == ""
 
 
+async def test_request_is_short_and_names_one_output_form(daemon: _Daemon, tmp_path: Path) -> None:
+    tool = ClaudeCodeTool(working_dir=str(tmp_path))
+    await tool.execute(prompt="Write hello.ts", agent_type="frontend", skill_name="code-generation")
+
+    message = daemon.posts[0]["body"]["message"]
+    assert "Write hello.ts" in message
+    assert message.count("filepath:") == 1
+    # Nothing that tells the agent to write files itself or to follow another format.
+    for forbidden in ("Write tool", "CLAUDE.md", "language:path", "## Skill", "React", "NestJS", "Prisma"):
+        assert forbidden not in message
+    assert len(message) < 600
+
+
+def test_task_prompt_is_the_task_and_nothing_else() -> None:
+    import json as _json
+    from types import SimpleNamespace
+
+    from mcp_plugins.servers.grpc_host.task_executor import TaskExecutor
+
+    task = SimpleNamespace(
+        title="Funktion summe",
+        description="Plain JavaScript. Create exactly one file: src/summe.js.",
+        output_files=["src/summe.js"],
+        success_criteria="src/summe.js exists",
+    )
+    prompt = TaskExecutor._openfang_task_prompt(task)
+
+    assert prompt.splitlines()[0] == "# Task: Funktion summe"
+    assert "Plain JavaScript" in prompt and "- src/summe.js" in prompt and "Done when: src/summe.js exists" in prompt
+    for forbidden in ("Prisma", "valibot", "generated/", "Project Rules"):
+        assert forbidden not in prompt
+
+    # Length of the real probe request, for the record (no model involved).
+    probe = Path(r"C:\Users\User\ClaudeWork\coding-arbeit\probe2\tasks\epic-001-tasks.json")
+    if probe.is_file():
+        for raw in _json.loads(probe.read_text(encoding="utf-8"))["tasks"]:
+            raw.setdefault("output_files", [])
+            text = TaskExecutor._openfang_task_prompt(SimpleNamespace(**raw))
+            print(f"PROBE_REQUEST_CHARS {raw['id']} {len(text)}")
+            assert len(text) < 1500
+
+
 def test_recovery_planner_has_no_client_in_openfang_mode(daemon: _Daemon) -> None:
     from src.mcp.planner import MCPPlanner
 

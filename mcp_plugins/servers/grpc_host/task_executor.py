@@ -688,11 +688,20 @@ class TaskExecutor:
                 error="ClaudeCodeTool not available",
             )
 
-        # Stage 1: Gather all context
-        context = self._gather_context(task, skill_name)
+        if getattr(claude_tool, "backend_type", "") == "openfang":
+            # One call per task: no planning call, no skill text, no rules for a
+            # fixed tech stack. The task file already says what to build. If the
+            # single call fails, the task fails - there is nothing to fall back to.
+            context = ""
+            execution_plan = self._openfang_task_prompt(task)
+        else:
+            # Stage 1: Gather all context
+            context = self._gather_context(task, skill_name)
 
         # Stage 1b: Optionally distill into execution plan (two-stage mode)
-        if self.two_stage:
+        if getattr(claude_tool, "backend_type", "") == "openfang":
+            pass
+        elif self.two_stage:
             execution_plan = await self._generate_execution_plan(task, context)
         else:
             # Single-stage: wrap raw context with path rules and send directly
@@ -841,6 +850,16 @@ Output ONLY the execution plan, nothing else."""
 
         # Try 3: Return empty to trigger fallback to raw context
         return ""
+
+    @staticmethod
+    def _openfang_task_prompt(task: Task) -> str:
+        """The whole request for one task in OpenFang-only mode: short and self-contained."""
+        parts = [f"# Task: {task.title}", "", (task.description or "").strip()]
+        if task.output_files:
+            parts.extend(["", "Files to return:", *[f"- {f}" for f in task.output_files]])
+        if task.success_criteria:
+            parts.extend(["", f"Done when: {task.success_criteria}"])
+        return "\n".join(parts).strip()
 
     def _wrap_plan_for_execution(self, task: Task, plan: str) -> str:
         """
