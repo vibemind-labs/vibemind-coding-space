@@ -268,49 +268,10 @@ class EpicOrchestrator:
         self._current_epic_id = epic_id
 
         try:
-            # 0. Start Society of Mind bridge if enabled
-            if self.enable_som and self.som_bridge is None:
-                try:
-                    from som_bridge import SoMBridge, SoMBridgeConfig
-                except ImportError:
-                    from mcp_plugins.servers.grpc_host.som_bridge import SoMBridge, SoMBridgeConfig
-
-                # Support dict (from society_defaults.json) or SoMBridgeConfig
-                if isinstance(self.som_config, dict):
-                    som_cfg = SoMBridgeConfig(**{
-                        k: v for k, v in self.som_config.items()
-                        if hasattr(SoMBridgeConfig, k)
-                    })
-                elif isinstance(self.som_config, SoMBridgeConfig):
-                    som_cfg = self.som_config
-                else:
-                    som_cfg = SoMBridgeConfig()
-
-                self.som_bridge = SoMBridge(
-                    project_path=str(self.project_path),
-                    output_dir=str(self.output_dir),
-                    config=som_cfg,
-                )
-                await self.som_bridge.start()
-
-                # Pass bridge to TaskExecutor
-                self.task_executor.som_bridge = self.som_bridge
-
-                # Publish VNC URL + detected profile to Dashboard
-                await self._publish_event({
-                    "type": "vnc_preview_ready",
-                    "url": self.som_bridge.get_vnc_url(),
-                    "port": self.som_bridge.vnc_port,
-                    "project_profile": (
-                        self.som_bridge.project_profile.to_dict()
-                        if self.som_bridge.project_profile else None
-                    ),
-                })
-
-                logger.info(
-                    f"SoM bridge started | agents={len(self.som_bridge.agents)} | "
-                    f"vnc={self.som_bridge.get_vnc_url()}"
-                )
+            # 0. Society of Mind is removed; enable_som no longer starts anything.
+            if self.enable_som:
+                logger.warning("enable_som ignored: Society of Mind was removed, running without it")
+                self.enable_som = False
 
             # 1. Load or generate tasks
             task_list = self._load_or_generate_tasks(epic_id)
