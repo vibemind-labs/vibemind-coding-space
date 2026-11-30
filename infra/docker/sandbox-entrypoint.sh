@@ -10,6 +10,7 @@
 #   ENABLE_VNC: Enable VNC streaming (true/false)
 #   VNC_PORT: VNC server port (default: 5900)
 #   NOVNC_PORT: noVNC web port (default: 6080)
+#   ENABLE_CDP: Expose Chromium DevTools Protocol on 9223 via socat (true/false)
 
 set +e  # Don't exit on errors — keep container alive for debugging
 
@@ -17,6 +18,13 @@ echo "=== Sandbox Test Starting ==="
 echo "Project Type: ${PROJECT_TYPE:-auto}"
 echo "Working Directory: $(pwd)"
 echo "VNC Enabled: ${ENABLE_VNC:-false}"
+
+# Chrome DevTools Protocol (opt-in): CDP on loopback, forwarded to 0.0.0.0:9223
+CDP_FLAGS=""
+if [ "$ENABLE_CDP" = "true" ]; then
+    CDP_FLAGS="--remote-debugging-port=9222"
+    socat TCP-LISTEN:9223,fork,reuseaddr TCP:127.0.0.1:9222 &
+fi
 
 # Store the app URL for browser opening
 APP_URL=""
@@ -202,7 +210,7 @@ start_loading_browser() {
 LOADINGEOF
 
         # Start Chromium with loading page
-        chromium \
+        chromium $CDP_FLAGS \
             --no-sandbox \
             --disable-gpu \
             --disable-software-rasterizer \
@@ -236,7 +244,7 @@ start_browser_for_vnc() {
         fi
 
         # Start Chromium in kiosk mode with the app URL
-        chromium \
+        chromium $CDP_FLAGS \
             --no-sandbox \
             --disable-gpu \
             --disable-software-rasterizer \
@@ -717,7 +725,7 @@ start_mobile_preview() {
             # Point the kiosk browser at the app
             pkill -f "chromium.*kiosk" 2>/dev/null || true
             sleep 2
-            chromium $CHROMIUM_FLAGS --kiosk --app="$FRONTEND_URL" --display=:99 &
+            chromium $CDP_FLAGS $CHROMIUM_FLAGS --kiosk --app="$FRONTEND_URL" --display=:99 &
         fi
 
         echo "Android Emulator started (PID: $EMU_PID)"
@@ -728,7 +736,7 @@ start_mobile_preview() {
             echo "Opening Chromium in VNC with $FRONTEND_URL"
             pkill -f "chromium.*kiosk" 2>/dev/null || true
             sleep 2
-            chromium $CHROMIUM_FLAGS --kiosk --app="$FRONTEND_URL" --display=:99 &
+            chromium $CDP_FLAGS $CHROMIUM_FLAGS --kiosk --app="$FRONTEND_URL" --display=:99 &
         fi
     fi
 
